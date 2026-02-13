@@ -18,6 +18,7 @@ namespace brkga3 {
 
 struct Population {
     int gpu_id = -1;
+    int pop_global_idx = -1;  // unique index across all GPUs [0, totalPopulations)
 
     // --- Evolution storage (AoS layout) ---
     // d_chromosomes[chrom_i * chrom_len + gene_j]
@@ -73,7 +74,7 @@ struct Population {
 
     // Allocate all GPU memory and initialize.
     // Sets the CUDA device to gpu_id internally.
-    static Population create(int gpu_id, const BrkgaConfig& cfg);
+    static Population create(int gpu_id, int pop_global_idx, const BrkgaConfig& cfg);
 
     // Free all GPU memory and destroy streams/events.
     static void destroy(Population& pop);

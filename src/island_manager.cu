@@ -19,6 +19,8 @@ IslandManager::IslandManager(const BrkgaConfig& cfg, DecoderFactory factory)
     : cfg_(cfg)
 {
     const int num_gpus = static_cast<int>(cfg_.num_gpus);
+    const int num_pops_per_gpu = static_cast<int>(cfg_.num_populations);
+    const int total_pops = static_cast<int>(cfg_.totalPopulations());
     const int available = getDeviceCount();
 
     if (num_gpus > available) {
@@ -26,9 +28,10 @@ IslandManager::IslandManager(const BrkgaConfig& cfg, DecoderFactory factory)
         throw std::runtime_error("Insufficient GPUs");
     }
 
-    log::info("Initializing %d GPU island(s)", num_gpus);
+    log::info("Initializing %d population(s) across %d GPU(s) (%d per GPU)",
+              total_pops, num_gpus, num_pops_per_gpu);
 
-    // Enable P2P access between all GPU pairs (for migration)
+    // Enable P2P access between all GPU pairs (for cross-GPU migration)
     if (num_gpus > 1) {
         for (int i = 0; i < num_gpus; ++i) {
             setDevice(i);
@@ -52,46 +55,63 @@ IslandManager::IslandManager(const BrkgaConfig& cfg, DecoderFactory factory)
         }
     }
 
-    // Create populations and decoders
-    populations_.reserve(num_gpus);
+    // Create all populations and one decoder per GPU
+    populations_.reserve(total_pops);
     decoders_.reserve(num_gpus);
 
-    for (int i = 0; i < num_gpus; ++i) {
-        populations_.push_back(Population::create(i, cfg_));
-        decoders_.push_back(factory(i));
+    for (int gpu = 0; gpu < num_gpus; ++gpu) {
+        // Create decoder for this GPU (shared across its populations)
+        decoders_.push_back(factory(gpu));
+
+        // Create populations on this GPU
+        for (int local = 0; local < num_pops_per_gpu; ++local) {
+            int global_idx = gpu * num_pops_per_gpu + local;
+            populations_.push_back(Population::create(gpu, global_idx, cfg_));
+        }
     }
 
-    // Initialize populations and decoders
-    for (int i = 0; i < num_gpus; ++i) {
-        setDevice(i);
+    // Initialize all populations and decoders
+    for (int gpu = 0; gpu < num_gpus; ++gpu) {
+        setDevice(gpu);
 
-        // Initialize population (random chromosomes, iota arrays, RNG states)
-        populations_[i].initialize(cfg_);
+        // Initialize decoder once per GPU
+        decoders_[gpu]->initialize(gpu, cfg_.chromosome_length, cfg_.population_size);
 
-        // Initialize decoder (upload problem data)
-        decoders_[i]->initialize(i, cfg_.chromosome_length, cfg_.population_size);
+        // Initialize each population on this GPU
+        for (int local = 0; local < num_pops_per_gpu; ++local) {
+            int p = gpu * num_pops_per_gpu + local;
+            populations_[p].initialize(cfg_);
+        }
     }
 
-    // Run initial decode + sort on all GPUs
-    for (int i = 0; i < num_gpus; ++i) {
-        prepareDecodeOnGpu(i);
-        decodeOnGpu(i);
-        sortFitnessOnGpu(i);
+    // Run initial decode + sort on all populations
+    for (int p = 0; p < total_pops; ++p) {
+        prepareDecodeOnPop(p);
+        decodeOnPop(p);
+        sortFitnessOnPop(p);
     }
 
-    // Sync all GPUs to ensure initialization is complete
-    syncAllGpus();
+    // Sync all populations to ensure initialization is complete
+    syncAllPops();
 
-    log::info("All %d GPU islands initialized", num_gpus);
+    log::info("All %d population(s) initialized across %d GPU(s)", total_pops, num_gpus);
 }
 
 IslandManager::~IslandManager() {
-    for (int i = 0; i < static_cast<int>(cfg_.num_gpus); ++i) {
-        setDevice(i);
-        if (decoders_[i]) {
-            decoders_[i]->finalize();
+    const int num_gpus = static_cast<int>(cfg_.num_gpus);
+    const int total_pops = static_cast<int>(cfg_.totalPopulations());
+
+    // Finalize decoders (one per GPU)
+    for (int gpu = 0; gpu < num_gpus; ++gpu) {
+        setDevice(gpu);
+        if (decoders_[gpu]) {
+            decoders_[gpu]->finalize();
         }
-        Population::destroy(populations_[i]);
+    }
+
+    // Destroy all populations
+    for (int p = 0; p < total_pops; ++p) {
+        Population::destroy(populations_[p]);
     }
 }
 
@@ -100,49 +120,51 @@ IslandManager::~IslandManager() {
 // ============================================================================
 
 void IslandManager::launchGeneration() {
-    const int num_gpus = static_cast<int>(cfg_.num_gpus);
+    const int total_pops = static_cast<int>(cfg_.totalPopulations());
 
-    // Launch the full pipeline on each GPU (non-blocking to host)
-    for (int i = 0; i < num_gpus; ++i) {
-        evolveOnGpu(i);
-        prepareDecodeOnGpu(i);
-        decodeOnGpu(i);
-        sortFitnessOnGpu(i);
+    // Launch the full pipeline on each population (non-blocking to host)
+    for (int p = 0; p < total_pops; ++p) {
+        evolveOnPop(p);
+        prepareDecodeOnPop(p);
+        decodeOnPop(p);
+        sortFitnessOnPop(p);
 
-        // Record that this generation is complete on this GPU
-        setDevice(i);
-        BRKGA_CUDA_CHECK(cudaEventRecord(populations_[i].generation_done,
-                                          populations_[i].compute_stream));
+        // Record that this generation is complete on this population
+        int gpu = gpuOf(p);
+        setDevice(gpu);
+        BRKGA_CUDA_CHECK(cudaEventRecord(populations_[p].generation_done,
+                                          populations_[p].compute_stream));
     }
 }
 
-void IslandManager::syncAllGpus() {
-    for (int i = 0; i < static_cast<int>(cfg_.num_gpus); ++i) {
-        setDevice(i);
-        BRKGA_CUDA_CHECK(cudaStreamSynchronize(populations_[i].compute_stream));
+void IslandManager::syncAllPops() {
+    const int total_pops = static_cast<int>(cfg_.totalPopulations());
+    for (int p = 0; p < total_pops; ++p) {
+        setDevice(gpuOf(p));
+        BRKGA_CUDA_CHECK(cudaStreamSynchronize(populations_[p].compute_stream));
     }
 }
 
-void IslandManager::redecodeAllGpus() {
-    const int num_gpus = static_cast<int>(cfg_.num_gpus);
-    for (int i = 0; i < num_gpus; ++i) {
-        prepareDecodeOnGpu(i);
-        decodeOnGpu(i);
-        sortFitnessOnGpu(i);
+void IslandManager::redecodeAllPops() {
+    const int total_pops = static_cast<int>(cfg_.totalPopulations());
+    for (int p = 0; p < total_pops; ++p) {
+        prepareDecodeOnPop(p);
+        decodeOnPop(p);
+        sortFitnessOnPop(p);
     }
 }
 
 // ============================================================================
-// Evolution step (per GPU)
+// Evolution step (per population)
 // ============================================================================
 
-void IslandManager::evolveOnGpu(int gpu_id) {
-    setDevice(gpu_id);
-    Population& pop = populations_[gpu_id];
+void IslandManager::evolveOnPop(int pop_idx) {
+    int gpu = gpuOf(pop_idx);
+    setDevice(gpu);
+    Population& pop = populations_[pop_idx];
     cudaStream_t stream = pop.compute_stream;
 
-    // Step 1: Fill d_chromosomes_tmp with random floats.
-    // These serve as random toss values for crossover and random genes for mutants.
+    // Step 1: Fill d_chromosomes_tmp with random floats
     BRKGA_CURAND_CHECK(curandGenerateUniform(
         pop.rng_generator, pop.d_chromosomes_tmp, cfg_.totalGenes()));
 
@@ -161,9 +183,9 @@ void IslandManager::evolveOnGpu(int gpu_id) {
     // Step 3: Copy elite chromosomes from old generation to new
     evolveCopyElite(
         stream,
-        pop.d_chromosomes_tmp,   // destination
-        pop.d_chromosomes,       // source (current gen)
-        pop.d_fitness_idx,       // rank -> chromosome index
+        pop.d_chromosomes_tmp,
+        pop.d_chromosomes,
+        pop.d_fitness_idx,
         cfg_.num_elites,
         cfg_.chromosome_length,
         cfg_.threads_per_block);
@@ -171,8 +193,8 @@ void IslandManager::evolveOnGpu(int gpu_id) {
     // Step 4: Crossover to generate offspring
     evolveMate(
         stream,
-        pop.d_chromosomes_tmp,   // in/out: random toss -> offspring
-        pop.d_chromosomes,       // source (current gen)
+        pop.d_chromosomes_tmp,
+        pop.d_chromosomes,
         pop.d_fitness_idx,
         pop.d_parents,
         pop.d_bias_cdf,
@@ -183,7 +205,7 @@ void IslandManager::evolveOnGpu(int gpu_id) {
         cfg_.chromosome_length,
         cfg_.threads_per_block);
 
-    // Step 5: Swap generations (d_chromosomes_tmp is now the current generation)
+    // Step 5: Swap generations
     std::swap(pop.d_chromosomes, pop.d_chromosomes_tmp);
 }
 
@@ -191,13 +213,13 @@ void IslandManager::evolveOnGpu(int gpu_id) {
 // Prepare decode (transpose or segmented sort)
 // ============================================================================
 
-void IslandManager::prepareDecodeOnGpu(int gpu_id) {
-    setDevice(gpu_id);
-    Population& pop = populations_[gpu_id];
+void IslandManager::prepareDecodeOnPop(int pop_idx) {
+    int gpu = gpuOf(pop_idx);
+    setDevice(gpu);
+    Population& pop = populations_[pop_idx];
     cudaStream_t stream = pop.compute_stream;
 
     if (cfg_.decode_mode == DecodeMode::CHROMOSOME) {
-        // Transpose AoS -> SoA for coalesced decoder reads
         transposeAoStoSoA(
             stream,
             pop.d_chromosomes_soa,
@@ -205,23 +227,20 @@ void IslandManager::prepareDecodeOnGpu(int gpu_id) {
             cfg_.population_size,
             cfg_.chromosome_length);
     } else {
-        // Sort genes within each chromosome to produce permutation indices.
-        // We need to copy genes to sort_keys_tmp because CUB sort is not in-place.
         BRKGA_CUDA_CHECK(cudaMemcpyAsync(
             pop.d_sort_keys_tmp, pop.d_chromosomes,
             cfg_.totalGenes() * sizeof(Gene),
             cudaMemcpyDeviceToDevice, stream));
 
-        // Reset iota_genes for each sort (CUB overwrites the values)
         fillIotaMod(stream, pop.d_iota_genes,
                     cfg_.totalGenes(), cfg_.chromosome_length);
 
         sortGenesSegmented(
             stream,
-            pop.d_sort_keys_tmp,     // keys out (sorted genes, not needed after)
-            pop.d_permutations,      // values out (permutation indices)
-            pop.d_sort_keys_tmp,     // keys in (copy of genes)
-            pop.d_iota_genes,        // values in (iota mod chrom_len)
+            pop.d_sort_keys_tmp,
+            pop.d_permutations,
+            pop.d_sort_keys_tmp,
+            pop.d_iota_genes,
             pop.d_cub_seg_sort_tmp,
             pop.cub_seg_sort_tmp_bytes,
             cfg_.population_size,
@@ -233,11 +252,13 @@ void IslandManager::prepareDecodeOnGpu(int gpu_id) {
 // Decode (call user's decoder)
 // ============================================================================
 
-void IslandManager::decodeOnGpu(int gpu_id) {
-    setDevice(gpu_id);
-    Population& pop = populations_[gpu_id];
+void IslandManager::decodeOnPop(int pop_idx) {
+    int gpu = gpuOf(pop_idx);
+    setDevice(gpu);
+    Population& pop = populations_[pop_idx];
 
-    decoders_[gpu_id]->decode(
+    // Use the decoder for this GPU (shared across populations on the same GPU)
+    decoders_[gpu]->decode(
         pop.compute_stream,
         cfg_.population_size,
         cfg_.chromosome_length,
@@ -250,12 +271,12 @@ void IslandManager::decodeOnGpu(int gpu_id) {
 // Sort fitness to produce ranking
 // ============================================================================
 
-void IslandManager::sortFitnessOnGpu(int gpu_id) {
-    setDevice(gpu_id);
-    Population& pop = populations_[gpu_id];
+void IslandManager::sortFitnessOnPop(int pop_idx) {
+    int gpu = gpuOf(pop_idx);
+    setDevice(gpu);
+    Population& pop = populations_[pop_idx];
     cudaStream_t stream = pop.compute_stream;
 
-    // Reset iota for fitness sort input values
     fillIota(stream, pop.d_iota_pop, cfg_.population_size);
 
     sortFitness(
@@ -271,17 +292,19 @@ void IslandManager::sortFitnessOnGpu(int gpu_id) {
 
 // ============================================================================
 // Migration: all-pairs exchange with delayed application
+// Handles both same-GPU (cudaMemcpyAsync DtoD) and cross-GPU (cudaMemcpyPeerAsync)
 // ============================================================================
 
 void IslandManager::migrateSend() {
-    const int N = static_cast<int>(cfg_.num_gpus);
+    const int N = static_cast<int>(cfg_.totalPopulations());
     if (N <= 1) return;
 
     const std::size_t elites_bytes = cfg_.num_elites_to_migrate
                                      * cfg_.chromosome_length * sizeof(Gene);
 
     for (int i = 0; i < N; ++i) {
-        setDevice(i);
+        int gpu_i = gpuOf(i);
+        setDevice(gpu_i);
         Population& src = populations_[i];
 
         // Pack elites into send buffer (on compute_stream, after sort)
@@ -300,45 +323,57 @@ void IslandManager::migrateSend() {
         BRKGA_CUDA_CHECK(cudaStreamWaitEvent(src.comm_stream,
                                               src.generation_done, 0));
 
-        // Send elites to ALL other GPUs
+        // Send elites to ALL other populations
         for (int j = 0; j < N; ++j) {
             if (j == i) continue;
             Population& dst = populations_[j];
 
-            // Unique slot for sender i in destination j's recv_buf:
-            // senders 0..N-1 (excluding j) map to slots 0..N-2
+            // Unique slot for sender i in destination j's recv_buf
             int slot = (i < j) ? i : i - 1;
 
             Gene* dst_offset = dst.d_migration_recv_buf
                                + slot * cfg_.num_elites_to_migrate
                                       * cfg_.chromosome_length;
 
-            BRKGA_CUDA_CHECK(cudaMemcpyPeerAsync(
-                dst_offset, j,
-                src.d_migration_send_buf, i,
-                elites_bytes, src.comm_stream));
+            int gpu_j = gpuOf(j);
+            if (gpu_i == gpu_j) {
+                // Same GPU: device-to-device copy on same device
+                BRKGA_CUDA_CHECK(cudaMemcpyAsync(
+                    dst_offset,
+                    src.d_migration_send_buf,
+                    elites_bytes,
+                    cudaMemcpyDeviceToDevice,
+                    src.comm_stream));
+            } else {
+                // Cross-GPU: peer-to-peer transfer
+                BRKGA_CUDA_CHECK(cudaMemcpyPeerAsync(
+                    dst_offset, gpu_j,
+                    src.d_migration_send_buf, gpu_i,
+                    elites_bytes, src.comm_stream));
+            }
         }
 
-        // Record that all sends from this GPU are complete
+        // Record that all sends from this population are complete
         BRKGA_CUDA_CHECK(cudaEventRecord(src.migration_sent,
                                           src.comm_stream));
     }
 
-    log::debug("Migration sent (all-pairs, %u GPUs)", cfg_.num_gpus);
+    log::debug("Migration sent (all-pairs, %u populations across %u GPUs)",
+               cfg_.totalPopulations(), cfg_.num_gpus);
 }
 
 void IslandManager::migrateApply() {
-    const int N = static_cast<int>(cfg_.num_gpus);
+    const int N = static_cast<int>(cfg_.totalPopulations());
     if (N <= 1) return;
 
     const std::uint32_t total_immigrants =
         (N - 1) * cfg_.num_elites_to_migrate;
 
     for (int i = 0; i < N; ++i) {
-        setDevice(i);
+        setDevice(gpuOf(i));
         Population& pop = populations_[i];
 
-        // Wait for ALL source GPUs to finish sending
+        // Wait for ALL source populations to finish sending
         for (int j = 0; j < N; ++j) {
             if (j == i) continue;
             BRKGA_CUDA_CHECK(cudaStreamWaitEvent(pop.compute_stream,
@@ -357,7 +392,7 @@ void IslandManager::migrateApply() {
             cfg_.threads_per_block);
     }
 
-    log::debug("Migration applied (%u immigrants per GPU from %d senders)",
+    log::debug("Migration applied (%u immigrants per population from %d senders)",
                total_immigrants, N - 1);
 }
 
@@ -365,53 +400,51 @@ void IslandManager::migrateApply() {
 // Queries
 // ============================================================================
 
-int IslandManager::findBestGpu() {
-    syncAllGpus();
+int IslandManager::findBestPop() {
+    syncAllPops();
 
-    int best_gpu = 0;
+    int best_pop = 0;
     Fitness best_fitness = std::numeric_limits<Fitness>::max();
 
-    for (int i = 0; i < static_cast<int>(cfg_.num_gpus); ++i) {
-        setDevice(i);
+    const int total_pops = static_cast<int>(cfg_.totalPopulations());
+    for (int p = 0; p < total_pops; ++p) {
+        setDevice(gpuOf(p));
         Fitness f;
-        // Copy just the single best fitness value (rank 0)
         BRKGA_CUDA_CHECK(cudaMemcpy(
-            &f, populations_[i].d_fitness_sorted,
+            &f, populations_[p].d_fitness_sorted,
             sizeof(Fitness), cudaMemcpyDeviceToHost));
 
         if (cfg_.sense == OptimizationSense::MINIMIZE) {
-            if (f < best_fitness) { best_fitness = f; best_gpu = i; }
+            if (f < best_fitness) { best_fitness = f; best_pop = p; }
         } else {
-            if (f > best_fitness) { best_fitness = f; best_gpu = i; }
+            if (f > best_fitness) { best_fitness = f; best_pop = p; }
         }
     }
 
-    return best_gpu;
+    return best_pop;
 }
 
 Fitness IslandManager::getBestFitness() {
-    int best_gpu = findBestGpu();
-    setDevice(best_gpu);
+    int best_pop = findBestPop();
+    setDevice(gpuOf(best_pop));
 
     Fitness f;
     BRKGA_CUDA_CHECK(cudaMemcpy(
-        &f, populations_[best_gpu].d_fitness_sorted,
+        &f, populations_[best_pop].d_fitness_sorted,
         sizeof(Fitness), cudaMemcpyDeviceToHost));
     return f;
 }
 
 std::vector<Gene> IslandManager::getBestChromosome() {
-    int best_gpu = findBestGpu();
-    setDevice(best_gpu);
-    Population& pop = populations_[best_gpu];
+    int best_pop = findBestPop();
+    setDevice(gpuOf(best_pop));
+    Population& pop = populations_[best_pop];
 
-    // Get the chromosome index of the best (rank 0)
     GeneIndex best_idx;
     BRKGA_CUDA_CHECK(cudaMemcpy(
         &best_idx, pop.d_fitness_idx,
         sizeof(GeneIndex), cudaMemcpyDeviceToHost));
 
-    // Copy the chromosome
     std::vector<Gene> chromosome(cfg_.chromosome_length);
     BRKGA_CUDA_CHECK(cudaMemcpy(
         chromosome.data(),
@@ -423,17 +456,15 @@ std::vector<Gene> IslandManager::getBestChromosome() {
 }
 
 std::vector<GeneIndex> IslandManager::getBestPermutation() {
-    int best_gpu = findBestGpu();
-    setDevice(best_gpu);
-    Population& pop = populations_[best_gpu];
+    int best_pop = findBestPop();
+    setDevice(gpuOf(best_pop));
+    Population& pop = populations_[best_pop];
 
-    // Get the chromosome index of the best (rank 0)
     GeneIndex best_idx;
     BRKGA_CUDA_CHECK(cudaMemcpy(
         &best_idx, pop.d_fitness_idx,
         sizeof(GeneIndex), cudaMemcpyDeviceToHost));
 
-    // Copy the permutation
     std::vector<GeneIndex> perm(cfg_.chromosome_length);
     BRKGA_CUDA_CHECK(cudaMemcpy(
         perm.data(),

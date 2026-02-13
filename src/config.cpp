@@ -101,14 +101,17 @@ BrkgaConfig BrkgaConfig::Builder::build() const {
     if (cfg.num_gpus == 0)
         throw std::invalid_argument("num_gpus must be >= 1");
 
-    if (cfg.num_gpus > 1) {
+    if (cfg.num_populations == 0)
+        throw std::invalid_argument("num_populations must be >= 1");
+
+    if (cfg.totalPopulations() > 1) {
         if (cfg.migration_interval == 0)
             throw std::invalid_argument(
-                "migration_interval must be > 0 for multi-GPU");
+                "migration_interval must be > 0 for multiple populations");
 
         if (cfg.num_elites_to_migrate == 0)
             throw std::invalid_argument(
-                "num_elites_to_migrate must be > 0 for multi-GPU");
+                "num_elites_to_migrate must be > 0 for multiple populations");
 
         if (cfg.num_elites_to_migrate > cfg.num_elites)
             throw std::invalid_argument(

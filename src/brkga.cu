@@ -6,8 +6,8 @@ namespace brkga3 {
 Brkga::Brkga(const BrkgaConfig& cfg, DecoderFactory decoder_factory)
     : cfg_(cfg)
 {
-    log::info("Creating BRKGA 3.0 instance: %u GPUs, pop=%u, chrom_len=%u",
-              cfg_.num_gpus, cfg_.population_size, cfg_.chromosome_length);
+    log::info("Creating BRKGA 3.0 instance: %u GPU(s), %u pop(s)/GPU, pop_size=%u, chrom_len=%u",
+              cfg_.num_gpus, cfg_.num_populations, cfg_.population_size, cfg_.chromosome_length);
 
     island_mgr_ = std::make_unique<IslandManager>(cfg_, std::move(decoder_factory));
 
@@ -23,7 +23,7 @@ void Brkga::evolve() {
     if (migration_pending_ && gen_ >= migration_apply_gen_) {
         island_mgr_->migrateApply();
         // Re-decode and re-sort so immigrants get proper fitness rankings
-        island_mgr_->redecodeAllGpus();
+        island_mgr_->redecodeAllPops();
         migration_pending_ = false;
     }
 
@@ -31,9 +31,9 @@ void Brkga::evolve() {
     island_mgr_->launchGeneration();
 
     // Check if we should send migration this generation
-    if (cfg_.num_gpus > 1 && gen_ % cfg_.migration_interval == 0) {
-        // Must sync all GPUs so fitness sort is complete before packing elites
-        island_mgr_->syncAllGpus();
+    if (cfg_.totalPopulations() > 1 && gen_ % cfg_.migration_interval == 0) {
+        // Must sync all populations so fitness sort is complete before packing elites
+        island_mgr_->syncAllPops();
         island_mgr_->migrateSend();
 
         migration_pending_ = true;

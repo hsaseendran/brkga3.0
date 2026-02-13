@@ -10,12 +10,15 @@
 namespace brkga3 {
 
 // ============================================================================
-// IslandManager — orchestrates multi-GPU evolution pipeline
+// IslandManager — orchestrates multi-population, multi-GPU evolution pipeline
 //
-// Each GPU owns one Population (island). The manager:
-//   1. Launches the per-generation pipeline on all GPUs concurrently
-//   2. Handles inter-GPU elite migration (ring topology, delayed application)
-//   3. Queries results (best fitness/chromosome across all GPUs)
+// Supports N populations per GPU, each on its own CUDA stream.
+// Total populations = num_gpus * num_populations.
+//
+// The manager:
+//   1. Launches the per-generation pipeline on all populations concurrently
+//   2. Handles all-pairs elite migration (same-GPU via DtoD, cross-GPU via P2P)
+//   3. Queries results (best fitness/chromosome across all populations)
 //
 // All synchronization uses cudaEvent + cudaStreamWaitEvent.
 // No cudaDeviceSynchronize is ever called.
@@ -36,65 +39,50 @@ public:
 
     // ---- Per-generation pipeline ----
 
-    // Launch the full pipeline for one generation on all GPUs.
-    // Steps per GPU (all on compute_stream, non-blocking to host):
-    //   1. curandGenerateUniform (random toss + mutant genes)
-    //   2. selectParents
-    //   3. evolveCopyElite
-    //   4. evolveMate
-    //   5. swap(d_chromosomes, d_chromosomes_tmp)
-    //   6. transpose (CHROMOSOME mode) or segmented sort (PERMUTATION mode)
-    //   7. decode
-    //   8. sortFitness
-    //   9. cudaEventRecord(generation_done)
+    // Launch the full pipeline for one generation on all populations.
     void launchGeneration();
 
-    // Block host until all GPUs finish the current generation.
-    void syncAllGpus();
+    // Block host until all populations finish the current generation.
+    void syncAllPops();
 
     // ---- Migration ----
 
-    // Send top elites from each GPU to its neighbor (ring topology).
-    // Uses comm_stream, does not block compute_stream.
+    // Send top elites from each population to all others (all-pairs).
     void migrateSend();
 
     // Apply previously received immigrants (overwrites worst chromosomes).
-    // Waits on migration_ready event before proceeding.
     void migrateApply();
 
-    // Re-decode and re-sort all GPUs (e.g., after migration apply).
-    // This ensures immigrants get proper fitness rankings.
-    void redecodeAllGpus();
+    // Re-decode and re-sort all populations (e.g., after migration apply).
+    void redecodeAllPops();
 
     // ---- Queries (involves D→H transfer) ----
 
-    // Get the best fitness across all GPUs. Syncs all GPUs first.
     Fitness getBestFitness();
-
-    // Get the best chromosome (raw genes). Syncs all GPUs first.
     std::vector<Gene> getBestChromosome();
-
-    // Get the best permutation. Syncs all GPUs first.
-    // Only valid for PERMUTATION decode mode.
     std::vector<GeneIndex> getBestPermutation();
 
     // ---- Access ----
-    const Population& population(int gpu_id) const { return populations_[gpu_id]; }
-    Population& population(int gpu_id) { return populations_[gpu_id]; }
+    std::uint32_t totalPops() const { return cfg_.totalPopulations(); }
+    const Population& population(int pop_idx) const { return populations_[pop_idx]; }
+    Population& population(int pop_idx) { return populations_[pop_idx]; }
 
 private:
     BrkgaConfig cfg_;
-    std::vector<Population> populations_;
-    std::vector<std::unique_ptr<GpuDecoder>> decoders_;
+    std::vector<Population> populations_;           // [totalPopulations]
+    std::vector<std::unique_ptr<GpuDecoder>> decoders_;  // [num_gpus] — one per GPU
 
-    // Internal pipeline steps (operate on a single GPU)
-    void evolveOnGpu(int gpu_id);
-    void prepareDecodeOnGpu(int gpu_id);
-    void decodeOnGpu(int gpu_id);
-    void sortFitnessOnGpu(int gpu_id);
+    // Mapping helpers
+    int gpuOf(int pop_idx) const { return pop_idx / static_cast<int>(cfg_.num_populations); }
 
-    // Find which GPU has the best fitness (syncs first)
-    int findBestGpu();
+    // Internal pipeline steps (operate on a single population)
+    void evolveOnPop(int pop_idx);
+    void prepareDecodeOnPop(int pop_idx);
+    void decodeOnPop(int pop_idx);
+    void sortFitnessOnPop(int pop_idx);
+
+    // Find which population has the best fitness (syncs first)
+    int findBestPop();
 };
 
 } // namespace brkga3

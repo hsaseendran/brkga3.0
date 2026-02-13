@@ -13,16 +13,17 @@
 
 int main(int argc, char** argv) {
     if (argc < 2) {
-        std::fprintf(stderr, "Usage: %s <tsp_file> [num_gpus] [pop_size] [generations] [seed]\n",
+        std::fprintf(stderr, "Usage: %s <tsp_file> [num_gpus] [num_populations] [pop_size] [generations] [seed]\n",
                      argv[0]);
         return 1;
     }
 
     const std::string tsp_file = argv[1];
     const int num_gpus     = (argc > 2) ? std::atoi(argv[2]) : 1;
-    const int pop_size     = (argc > 3) ? std::atoi(argv[3]) : 512;
-    const int generations  = (argc > 4) ? std::atoi(argv[4]) : 1000;
-    const int seed         = (argc > 5) ? std::atoi(argv[5]) : 42;
+    const int num_pops     = (argc > 3) ? std::atoi(argv[3]) : 1;
+    const int pop_size     = (argc > 4) ? std::atoi(argv[4]) : 512;
+    const int generations  = (argc > 5) ? std::atoi(argv[5]) : 1000;
+    const int seed         = (argc > 6) ? std::atoi(argv[6]) : 42;
 
     // --- Load TSP instance ---
     std::printf("Loading TSP instance: %s\n", tsp_file.c_str());
@@ -40,6 +41,7 @@ int main(int argc, char** argv) {
         .numMutants(25)
         .numParents(2, brkga3::BiasType::LINEAR, 1)
         .numGpus(num_gpus)
+        .numPopulations(num_pops)
         .migrationInterval(50)
         .numElitesToMigrate(2)
         .threadsPerBlock(256)
@@ -50,12 +52,14 @@ int main(int argc, char** argv) {
     cfg.bias_cdf = {0.75f, 1.0f};
 
     std::printf("\nBRKGA Configuration:\n");
-    std::printf("  GPUs:       %u\n", cfg.num_gpus);
-    std::printf("  Pop size:   %u (per GPU)\n", cfg.population_size);
-    std::printf("  Elites:     %u\n", cfg.num_elites);
-    std::printf("  Mutants:    %u\n", cfg.num_mutants);
-    std::printf("  Crossover:  %u\n", cfg.num_crossover);
-    std::printf("  Parents:    %u\n", cfg.num_parents);
+    std::printf("  GPUs:        %u\n", cfg.num_gpus);
+    std::printf("  Pops/GPU:    %u\n", cfg.num_populations);
+    std::printf("  Total pops:  %u\n", cfg.totalPopulations());
+    std::printf("  Pop size:    %u (per population)\n", cfg.population_size);
+    std::printf("  Elites:      %u\n", cfg.num_elites);
+    std::printf("  Mutants:     %u\n", cfg.num_mutants);
+    std::printf("  Crossover:   %u\n", cfg.num_crossover);
+    std::printf("  Parents:     %u\n", cfg.num_parents);
     std::printf("  Generations: %d\n", generations);
 
     // --- Create decoder factory ---

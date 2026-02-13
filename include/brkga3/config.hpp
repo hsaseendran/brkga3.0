@@ -29,6 +29,7 @@ struct BrkgaConfig {
 
     // --- Multi-GPU island model ---
     std::uint32_t     num_gpus              = 1;
+    std::uint32_t     num_populations       = 1;   // populations per GPU
     std::uint32_t     migration_interval    = 50;
     std::uint32_t     num_elites_to_migrate = 2;
     std::uint32_t     migration_delay       = 2;
@@ -49,6 +50,7 @@ struct BrkgaConfig {
 
     // Convenience
     std::uint32_t totalGenes() const { return population_size * chromosome_length; }
+    std::uint32_t totalPopulations() const { return num_gpus * num_populations; }
 
     // --- Builder ---
     class Builder;
@@ -112,6 +114,11 @@ public:
 
     Builder& numGpus(std::uint32_t n) {
         cfg_.num_gpus = n;
+        return *this;
+    }
+
+    Builder& numPopulations(std::uint32_t n) {
+        cfg_.num_populations = n;
         return *this;
     }
 

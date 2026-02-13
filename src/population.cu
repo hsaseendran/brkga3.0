@@ -25,17 +25,18 @@ void deviceFree(T*& ptr) {
 
 } // anonymous namespace
 
-Population Population::create(int gpu_id, const BrkgaConfig& cfg) {
+Population Population::create(int gpu_id, int pop_global_idx, const BrkgaConfig& cfg) {
     Population pop;
     pop.gpu_id = gpu_id;
+    pop.pop_global_idx = pop_global_idx;
     setDevice(gpu_id);
 
     const std::size_t total_genes = cfg.totalGenes();
     const std::uint32_t pop_size  = cfg.population_size;
     const std::uint32_t chrom_len = cfg.chromosome_length;
 
-    log::info("GPU %d: Allocating population (pop=%u, chrom_len=%u, %.1f MB)",
-              gpu_id, pop_size, chrom_len,
+    log::info("GPU %d, Pop %d: Allocating population (pop=%u, chrom_len=%u, %.1f MB)",
+              gpu_id, pop_global_idx, pop_size, chrom_len,
               static_cast<float>(total_genes * sizeof(Gene) * 2) / (1024.0f * 1024.0f));
 
     // --- Evolution storage (AoS) ---
@@ -92,10 +93,10 @@ Population Population::create(int gpu_id, const BrkgaConfig& cfg) {
                                                cudaEventDisableTiming));
 
     // --- Migration staging ---
-    if (cfg.num_gpus > 1) {
+    if (cfg.totalPopulations() > 1) {
         std::size_t send_size = cfg.num_elites_to_migrate * chrom_len;
-        // Recv buffer holds immigrants from ALL other GPUs (all-pairs exchange)
-        std::size_t recv_size = (cfg.num_gpus - 1) * cfg.num_elites_to_migrate * chrom_len;
+        // Recv buffer holds immigrants from ALL other populations (all-pairs exchange)
+        std::size_t recv_size = (cfg.totalPopulations() - 1) * cfg.num_elites_to_migrate * chrom_len;
         pop.d_migration_send_buf = deviceAlloc<Gene>(send_size);
         pop.d_migration_recv_buf = deviceAlloc<Gene>(recv_size);
     }
@@ -104,7 +105,7 @@ Population Population::create(int gpu_id, const BrkgaConfig& cfg) {
     BRKGA_CURAND_CHECK(curandCreateGenerator(&pop.rng_generator,
                                               CURAND_RNG_PSEUDO_DEFAULT));
     BRKGA_CURAND_CHECK(curandSetPseudoRandomGeneratorSeed(
-        pop.rng_generator, cfg.seed + gpu_id));
+        pop.rng_generator, cfg.seed + pop_global_idx));
     BRKGA_CURAND_CHECK(curandSetStream(pop.rng_generator, pop.compute_stream));
 
     return pop;
@@ -127,15 +128,16 @@ void Population::initialize(const BrkgaConfig& cfg) {
     }
 
     // Initialize RNG states for parent selection
-    // gpu_id * num_crossover ensures non-overlapping subsequences across GPUs
+    // pop_global_idx * num_crossover ensures non-overlapping subsequences across populations
     initRngStates(compute_stream, d_rng_states, cfg.seed,
-                  cfg.num_crossover, gpu_id * cfg.num_crossover);
+                  cfg.num_crossover, pop_global_idx * cfg.num_crossover);
 
     // Generate initial random population
     BRKGA_CURAND_CHECK(curandGenerateUniform(
         rng_generator, d_chromosomes, cfg.totalGenes()));
 
-    log::info("GPU %d: Population initialized with random chromosomes", gpu_id);
+    log::info("GPU %d, Pop %d: Population initialized with random chromosomes",
+              gpu_id, pop_global_idx);
 }
 
 void Population::destroy(Population& pop) {
